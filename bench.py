@@ -7,6 +7,10 @@ does not change upstream behaviour.  All workloads use fixed seeds and fixed
 inputs, are performed in isolated subprocesses (so peak RSS is meaningful), and
 compare outputs against references committed under benchmarks/refs/.
 
+Modified 2026-12-17: cross-platform memory/CPU metadata fallbacks (psutil,
+tracemalloc, Windows ctypes) and explicit UTF-8 file/subprocess encoding so the
+harness can be imported and inspected from native Windows and Linux.
+
 Usage:
     python bench.py --out benchmarks/baseline.json --write-refs benchmarks/refs
     python bench.py --out benchmarks/results/<name>.json --compare benchmarks/baseline.json
@@ -22,7 +26,6 @@ import json
 import os
 import platform
 import re
-import resource
 import shutil
 import statistics
 import subprocess
@@ -30,6 +33,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_REFS = ROOT / "benchmarks" / "refs"
@@ -107,8 +115,20 @@ def _single_ms(elapsed_s: float) -> dict:
 
 
 def _rss_mb() -> float:
-    # Linux reports ru_maxrss in KiB.
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    if resource is not None:
+        # Linux reports ru_maxrss in KiB; macOS reports bytes.
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
+    try:
+        import psutil  # optional cross-platform fallback
+        return float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    import tracemalloc
+    if not tracemalloc.is_tracing():
+        tracemalloc.start()
+    current, peak = tracemalloc.get_traced_memory()
+    return max(current, peak) / (1024.0 * 1024.0)
 
 
 def _json_sha256(obj) -> str:
@@ -121,7 +141,7 @@ def _write_json(path: Path | None, data: dict) -> None:
         sys.stdout.write(text)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +258,7 @@ def _worker_schedule(cfg: dict) -> dict:
     #    weights from model.safetensors.  Only those 8 tensors (~8.4 MB) are
     #    materialised, keeping this bounded while running the exact production
     #    method and inputs from _get_schedule(16, "cosine125_180").
-    cfg_json = json.loads((caramel.WEIGHTS / "config.json").read_text())
+    cfg_json = json.loads((caramel.WEIGHTS / "config.json").read_text(encoding="utf-8"))
     b = cfg_json["backbone"]
     local_rope = caramel.RotaryTable(
         cfg_json["flow"]["head_dim"], b["rope_theta"], b["max_pos"],
@@ -414,7 +434,7 @@ def _worker_vocoder(cfg: dict) -> dict:
     import mlx.core as mx
     import caramel
 
-    cfg_json = json.loads((caramel.WEIGHTS / "config.json").read_text())
+    cfg_json = json.loads((caramel.WEIGHTS / "config.json").read_text(encoding="utf-8"))
     t0 = time.perf_counter()
     voc = caramel.CaramelVocoder(caramel.WEIGHTS / "vocoder.safetensors", cfg_json["vocoder_rates"])
     load_s = time.perf_counter() - t0
@@ -509,6 +529,7 @@ def _worker_web(cfg: dict) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="caramel-bench-web-", dir=str(_tmp_root())))
     srv = None
     pool = None
+    thread = None
     try:
         sr = 48000
         n_files = 150
@@ -593,7 +614,7 @@ def _worker_web(cfg: dict) -> dict:
         sf.write(str(extra), sig, sr, subtype="PCM_16")
         os.utime(extra, (1800000000, 1800000000))
         status, data = request("GET", "/api/list")
-        items = json.loads(data)["items"] if status == 200 else []
+        items = json.loads(data.decode("utf-8"))["items"] if status == 200 else []
         added_ok = status == 200 and bool(items) and items[0]["name"] == "take_new.wav"
 
         # Security/validation smoke checks on the real handler.
@@ -622,10 +643,13 @@ def _worker_web(cfg: dict) -> dict:
     finally:
         if srv is not None:
             try:
-                srv.shutdown()
+                if thread is not None and thread.is_alive():
+                    srv.shutdown()
                 srv.server_close()
             except Exception:
                 pass
+        if thread is not None:
+            thread.join(timeout=5)
         if pool is not None:
             pool.shutdown(wait=True)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -648,7 +672,7 @@ def _worker_main(argv: list[str]) -> int:
         return 64
     suite = argv[1]
     cfg_path = Path(argv[2])
-    cfg = json.loads(cfg_path.read_text())
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     try:
         result = WORKERS[suite](cfg)
         result["status"] = "ok"
@@ -660,7 +684,7 @@ def _worker_main(argv: list[str]) -> int:
             "error": f"{type(exc).__name__}: {exc}",
             "traceback": traceback.format_exc(),
         }
-    Path(cfg["result_path"]).write_text(json.dumps(result, indent=2, sort_keys=True))
+    Path(cfg["result_path"]).write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return 0 if result.get("status") == "ok" else 1
 
 
@@ -677,13 +701,13 @@ def _run_startup() -> dict:
     workloads = {}
     for name, cmd in commands.items():
         for _ in range(1):
-            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
             if r.returncode != 0:
                 raise RuntimeError(f"{name} warmup failed: {r.stderr[-500:]}")
         runs = []
         for _ in range(3):
             t0 = time.perf_counter()
-            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
             runs.append(time.perf_counter() - t0)
             if r.returncode != 0:
                 raise RuntimeError(f"{name} failed: {r.stderr[-500:]}")
@@ -705,11 +729,12 @@ def _run_worker_suite(suite: str, refs_dir: Path | None, write_refs_dir: Path | 
         "result_path": str(result_path),
         "seed": SEED,
     }
-    cfg_path.write_text(json.dumps(cfg))
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     try:
         proc = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), "_worker", suite, str(cfg_path)],
-            cwd=ROOT, capture_output=True, text=True, timeout=SUITE_TIMEOUTS[suite],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=SUITE_TIMEOUTS[suite],
         )
     except subprocess.TimeoutExpired:
         return {
@@ -720,7 +745,7 @@ def _run_worker_suite(suite: str, refs_dir: Path | None, write_refs_dir: Path | 
             "digests": {},
         }
     if result_path.is_file():
-        result = json.loads(result_path.read_text())
+        result = json.loads(result_path.read_text(encoding="utf-8"))
     else:
         result = {
             "status": "error",
@@ -830,26 +855,76 @@ def _build_comparison(base_doc: dict, current_doc: dict, source: str) -> dict:
 
 
 def _metadata() -> dict:
-    def mi() -> dict:
+    def memory_info() -> dict:
+        vals = {}
+        if sys.platform.startswith("linux"):
+            try:
+                for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                    k, v = line.split(":", 1)
+                    if k in ("MemTotal", "MemAvailable", "SwapTotal"):
+                        vals[k] = round(int(v.strip().split()[0]) / 1024 / 1024, 3)
+            except Exception:
+                vals = {}
+        if vals:
+            return {
+                "mem_total_gib": vals.get("MemTotal"),
+                "mem_available_gib": vals.get("MemAvailable"),
+                "swap_total_gib": vals.get("SwapTotal"),
+            }
         try:
-            vals = {}
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                k, v = line.split(":", 1)
-                if k in ("MemTotal", "MemAvailable", "SwapTotal"):
-                    vals[k] = round(int(v.strip().split()[0]) / 1024 / 1024, 3)
-            return {"mem_total_gib": vals.get("MemTotal"), "mem_available_gib": vals.get("MemAvailable"),
-                    "swap_total_gib": vals.get("SwapTotal")}
+            import psutil
+            vm = psutil.virtual_memory()
+            sm = psutil.swap_memory()
+            return {
+                "mem_total_gib": round(vm.total / 1024 ** 3, 3),
+                "mem_available_gib": round(vm.available / 1024 ** 3, 3),
+                "swap_total_gib": round(sm.total / 1024 ** 3, 3),
+            }
         except Exception:
-            return {}
+            pass
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                class MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                stat = MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    return {
+                        "mem_total_gib": round(stat.ullTotalPhys / 1024 ** 3, 3),
+                        "mem_available_gib": round(stat.ullAvailPhys / 1024 ** 3, 3),
+                        "swap_total_gib": None,
+                    }
+            except Exception:
+                pass
+        return {"mem_total_gib": None, "mem_available_gib": None, "swap_total_gib": None}
 
     cpu_model = None
-    try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if line.lower().startswith("model name"):
-                cpu_model = line.split(":", 1)[1].strip()
-                break
-    except Exception:
-        pass
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+                if line.lower().startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+    if not cpu_model:
+        if sys.platform == "win32":
+            cpu_model = os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor() or None
+        else:
+            cpu_model = platform.processor() or platform.machine() or None
 
     packages = {}
     for name in ("mlx", "mlx-cpu", "tokenizers", "numpy", "scipy", "soundfile",
@@ -863,14 +938,20 @@ def _metadata() -> dict:
     ffmpeg_version = None
     if ffmpeg:
         try:
-            r = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(
+                [ffmpeg, "-version"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10,
+            )
             ffmpeg_version = (r.stdout or r.stderr).splitlines()[0].strip()
         except Exception:
             pass
 
     def git(args: list[str]) -> str | None:
         try:
-            r = subprocess.run(["git", "-C", str(ROOT)] + args, capture_output=True, text=True, timeout=10)
+            r = subprocess.run(
+                ["git", "-C", str(ROOT)] + args, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10,
+            )
             return r.stdout.strip() if r.returncode == 0 else None
         except Exception:
             return None
@@ -884,7 +965,7 @@ def _metadata() -> dict:
         "python": sys.version.split()[0],
         "python_executable": sys.executable,
         "cpu": {"model": cpu_model, "logical_cpus": os.cpu_count()},
-        "memory": mi(),
+        "memory": memory_info(),
         "gpu": {
             "nvidia_devices": sorted(str(p) for p in Path("/dev").glob("nvidia*")) if Path("/dev").is_dir() else [],
         },
@@ -963,14 +1044,14 @@ def _main(argv: list[str]) -> int:
     # Write digest reference file for exact-output checks on later runs.
     if write_refs_dir is not None:
         (write_refs_dir / "digests.json").write_text(
-            json.dumps(all_digests, indent=2, sort_keys=True) + "\n"
+            json.dumps(all_digests, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
     # Reference exact checks (tokenizer ids, score indices, web response bytes).
     checks = _collect_checks(result["suites"])
     ref_digests_path = (refs_dir / "digests.json") if refs_dir else None
     if ref_digests_path is not None and ref_digests_path.is_file():
-        ref_digests = json.loads(ref_digests_path.read_text())
+        ref_digests = json.loads(ref_digests_path.read_text(encoding="utf-8"))
         checks.extend(_compare_digests(ref_digests, all_digests))
     elif write_refs_dir is not None:
         # Baseline run: arrays are the reference; exact digests were just saved.
@@ -992,7 +1073,7 @@ def _main(argv: list[str]) -> int:
     }
 
     if args.compare is not None:
-        base_doc = json.loads(args.compare.read_text())
+        base_doc = json.loads(args.compare.read_text(encoding="utf-8"))
         result["comparison"] = _build_comparison(base_doc, result, str(args.compare))
         result["comparison"]["fidelity_all_passed"] = all_passed
         if args.embed_baseline:
