@@ -2,6 +2,7 @@
 # naklecha/caramel-2, base commit f44268ee688ffb1d857c65905e0e35a5e5dd30f8):
 #   - lazy-import scipy/pyloudnorm/soundfile/tokenizers to reduce cold start time
 #   - batch time_table sin embeddings / MLP call
+#   - pipeline ffmpeg Opus encode/decode subprocesses
 
 """Caramel-2: text to speech on Apple Silicon, with MLX."""
 
@@ -419,6 +420,63 @@ class CaramelVocoder:
 # Output Voice Conditioning & Loudness Mastering
 # ---------------------------------------------------------------------------
 
+def _ffmpeg_opus_roundtrip(ff: List[str], fmt: List[str], pcm: bytes) -> bytes:
+    """Encode raw f32le PCM with libopus and decode it back, overlapping both ffmpeg processes."""
+    import threading
+
+    enc_cmd = ff + fmt + ["-i", "-", "-c:a", "libopus", "-application", "voip", "-b:a", "48k",
+                          "-frame_duration", "20", "-vbr", "on", "-f", "ogg", "-"]
+    dec_cmd = ff + ["-f", "ogg", "-c:a", "libopus", "-i", "-"] + fmt + ["-"]
+    encoder = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        decoder = subprocess.Popen(dec_cmd, stdin=encoder.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except BaseException:
+        encoder.kill()
+        encoder.wait()
+        encoder.stdin.close()
+        encoder.stdout.close()
+        encoder.stderr.close()
+        raise
+    encoder.stdout.close()
+    decoded = []
+    read_errors = []
+
+    def _drain_decoder():
+        try:
+            decoded.append(decoder.stdout.read())
+        except Exception as exc:  # pragma: no cover - defensive
+            read_errors.append(exc)
+
+    reader = threading.Thread(target=_drain_decoder)
+    reader.start()
+    try:
+        try:
+            encoder.stdin.write(pcm)
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                encoder.stdin.close()
+            except BrokenPipeError:
+                pass
+        encoder.wait()
+        decoder.wait()
+        reader.join()
+        enc_err = encoder.stderr.read()
+        dec_err = decoder.stderr.read()
+    finally:
+        decoder.stdout.close()
+        encoder.stderr.close()
+        decoder.stderr.close()
+    if encoder.returncode != 0 or decoder.returncode != 0 or read_errors:
+        raise subprocess.CalledProcessError(
+            encoder.returncode or decoder.returncode or 1,
+            enc_cmd if encoder.returncode else dec_cmd,
+            output=b"".join(decoded), stderr=enc_err + dec_err,
+        )
+    return decoded[0] if decoded else b""
+
+
 def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float = -16.0) -> np.ndarray:
     import pyloudnorm as pyln
     from scipy import ndimage, signal
@@ -443,12 +501,7 @@ def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float
         scale = min(1.0, 0.80 / max(float(np.max(np.abs(y))), 1e-9))
         fmt = ["-f", "f32le", "-ar", str(rate), "-ac", "1"]
         ff = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
-        enc = subprocess.check_output(
-            ff + fmt + ["-i", "-", "-c:a", "libopus", "-application", "voip", "-b:a", "48k",
-                        "-frame_duration", "20", "-vbr", "on", "-f", "ogg", "-"],
-            input=(y * scale).astype("<f4").tobytes(),
-        )
-        dec = subprocess.check_output(ff + ["-f", "ogg", "-c:a", "libopus", "-i", "-"] + fmt + ["-"], input=enc)
+        dec = _ffmpeg_opus_roundtrip(ff, fmt, (y * scale).astype("<f4").tobytes())
         y = np.frombuffer(dec, "<f4").astype(np.float64)[:len(y)] / scale
 
     # Single-gain -16 LUFS normalization with smooth transient true-peak limiter (preserves natural dynamics)
