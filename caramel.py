@@ -1,3 +1,7 @@
+# Modified 2026-12-17 by caramel-2-recomped contributors (fork of
+# naklecha/caramel-2, base commit f44268ee688ffb1d857c65905e0e35a5e5dd30f8):
+# lazy-import scipy/pyloudnorm/soundfile/tokenizers to reduce cold start time.
+
 """Caramel-2: text to speech on Apple Silicon, with MLX."""
 
 import argparse
@@ -13,10 +17,6 @@ from typing import Dict, Iterator, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-import pyloudnorm as pyln
-import soundfile as sf
-from scipy import ndimage, signal
-from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT if (ROOT / "model.safetensors").exists() else ROOT / "weights"
@@ -50,6 +50,8 @@ PAUSE_RE = re.compile("(" + "|".join(map(re.escape, PAUSE_TOKENS)) + ")")
 
 class CaramelTokenizer:
     def __init__(self, path: Path):
+        from tokenizers import Tokenizer
+
         self._tok = Tokenizer.from_file(str(path))
 
     def encode(self, text: str) -> List[int]:
@@ -406,6 +408,9 @@ class CaramelVocoder:
 # ---------------------------------------------------------------------------
 
 def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float = -16.0) -> np.ndarray:
+    import pyloudnorm as pyln
+    from scipy import ndimage, signal
+
     x = np.asarray(audio, dtype=np.float64)
     if np.max(np.abs(x)) < 0.001:
         return x.astype(np.float32)
@@ -488,6 +493,8 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
     """Rank batched candidates by single-voice clarity, clean pauses, speaker match, and pace consensus."""
     if len(candidates) == 1:
         return 0
+
+    from scipy import signal
 
     if ref_feat.ndim == 1:
         ref_vec = ref_feat.astype(np.float32)
@@ -821,6 +828,8 @@ class CaramelEngine:
                 output = output.with_name(output.name + ".wav")
             out_path = output if output.is_absolute() else OUT_DIR / output.name
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        import soundfile as sf
+
         sf.write(str(out_path), wav, SAMPLE_RATE, subtype="PCM_24")
 
         elapsed = time.perf_counter() - t0
