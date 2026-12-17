@@ -40,6 +40,10 @@ REAL_WEIGHTS_AVAILABLE = PARITY_AVAILABLE and all(
     for name in ("model.safetensors", "vocoder.safetensors", "voices.safetensors",
                  "config.json", "tokenizer.json")
 )
+TORCH_AVAILABLE = (
+    importlib.util.find_spec("torch") is not None
+    and importlib.util.find_spec("safetensors") is not None
+)
 
 
 def _diff(a, b) -> tuple[float, float]:
@@ -508,6 +512,60 @@ class SyntheticParityTests(unittest.TestCase):
                        self.torch_engine.vocoder.out_w):
             self.assertEqual(tensor.dtype, self.torch.float32)
             self.assertEqual(tensor.device.type, "cpu")
+
+
+@unittest.skipUnless(TORCH_AVAILABLE, "torch and safetensors are required")
+class TorchSyntheticSmokeTests(unittest.TestCase):
+    """Torch-only synthetic smoke test (used by the Windows CI workflow)."""
+
+    def test_torch_only_synthetic_generation_and_vocoder(self):
+        import torch
+
+        base = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else None
+        with tempfile.TemporaryDirectory(
+            prefix="caramel-torch-smoke-", dir=str(base) if base else None
+        ) as td:
+            weights_dir = Path(td)
+            cfg = _write_tiny_weights(weights_dir)
+            engine = ct.TorchEngine(
+                weights_dir, cfg, _FixedTokenizer(), device="cpu", dtype="bf16"
+            )
+            self.assertEqual(engine.torch_dtype, torch.bfloat16)
+
+            voc = engine.vocoder
+            lat = np.random.default_rng(11).standard_normal((1, 4, cfg["feat_dim"])).astype(np.float32)
+            full = voc.decode(lat)
+            state = {}
+            first = voc.decode(lat[:, :2, :].copy(), state)
+            second = voc.decode(lat[:, 2:, :].copy(), state)
+            streamed = np.concatenate([first, second])
+            max_abs, rms = _diff(full, streamed)
+            self.assertLessEqual(max_abs, 1e-4)
+            self.assertLessEqual(rms, 1e-5)
+            self.assertTrue(np.isfinite(full).all())
+            self.assertEqual(full.dtype, np.float32)
+
+            noise = _NoiseSource()
+            orig_randn = engine._randn
+            engine._randn = lambda shape, seed: torch.from_numpy(noise.next(shape)).to(
+                device=engine.device, dtype=engine.torch_dtype
+            )
+            try:
+                candidates = engine._patches_batch(
+                    text="hello", voice=caramel.VOICES[0], seed=7, steps=2,
+                    style="normal", schedule="flat125", batch_size=2,
+                )
+            finally:
+                engine._randn = orig_randn
+            self.assertEqual(len(candidates), 2)
+            for patches, done in candidates:
+                self.assertIsInstance(done, bool)
+                self.assertEqual(patches.shape[0], 1)
+                self.assertEqual(patches.shape[2], cfg["feat_dim"])
+                self.assertGreater(patches.shape[1], 0)
+                audio = engine.decode(patches)
+                self.assertGreater(audio.size, 0)
+                self.assertTrue(np.isfinite(audio).all())
 
 
 class TorchDeviceDtypeTests(unittest.TestCase):
