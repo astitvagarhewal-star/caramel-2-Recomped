@@ -1,6 +1,7 @@
 # Modified 2026-12-17 by caramel-2-recomped contributors (fork of
 # naklecha/caramel-2, base commit f44268ee688ffb1d857c65905e0e35a5e5dd30f8):
-# lazy-import scipy/pyloudnorm/soundfile/tokenizers to reduce cold start time.
+#   - lazy-import scipy/pyloudnorm/soundfile/tokenizers to reduce cold start time
+#   - batch time_table sin embeddings / MLP call
 
 """Caramel-2: text to speech on Apple Silicon, with MLX."""
 
@@ -259,15 +260,26 @@ class FlowEstimator(nn.Module):
         self.decoder = TransformerStack(h, cfg["intermediate_size"], cfg["num_layers"],
                                         cfg["num_heads"], kv_heads, cfg["head_dim"], eps, rope=rope)
 
-    def _sin_emb(self, val: float) -> mx.array:
+    def _sin_freqs(self) -> np.ndarray:
         half = self.hidden // 2
-        freq = np.exp(np.arange(half, dtype=np.float32) * -(math.log(10000.0) / (half - 1)))
-        ang = 1000.0 * float(val) * freq
+        freq = getattr(self, "_sin_freq_cache", None)
+        if freq is None or freq.shape[0] != half:
+            freq = np.exp(np.arange(half, dtype=np.float32) * -(math.log(10000.0) / (half - 1)))
+            self._sin_freq_cache = freq
+        return freq
+
+    def _sin_emb(self, val: float) -> mx.array:
+        ang = 1000.0 * float(val) * self._sin_freqs()
         return mx.array(np.concatenate([np.sin(ang), np.cos(ang)])[None, :], dtype=mx.bfloat16)
+
+    def _sin_emb_batch(self, vals: np.ndarray) -> mx.array:
+        ang = 1000.0 * np.asarray(vals, dtype=np.float32)[:, None] * self._sin_freqs()[None, :]
+        return mx.array(np.concatenate([np.sin(ang), np.cos(ang)], axis=-1), dtype=mx.bfloat16)
 
     def time_table(self, t_span: np.ndarray) -> mx.array:
         dt0 = self.delta_time_mlp(self._sin_emb(0.0))
-        table = mx.stack([self.time_mlp(self._sin_emb(float(t))) + dt0 for t in t_span[:-1]], axis=0)[:, :, None, :]
+        emb = self._sin_emb_batch(t_span[:-1])
+        table = (self.time_mlp(emb) + dt0)[:, None, None, :]
         mx.eval(table)
         return table
 
