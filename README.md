@@ -210,16 +210,19 @@ py -3.12 -m venv .venv
 
 #### Platform support status
 
+Latest verification: **2026-12-17**.
+
 | Platform / backend | Status |
 | --- | --- |
-| macOS Apple Silicon, MLX (`--backend mlx`) | Upstream-supported; preserved by this fork and checked against the existing optimization tests. |
-| Linux x86_64 CPU, MLX (`--backend mlx`) | Verified in this fork (see benchmarks below); all 11 original optimization tests pass. |
-| Linux x86_64 CPU, PyTorch (`--backend torch --device cpu`) | Verified: synthetic full pipeline and bounded real-weight parity checks pass (vocoder, `time_table` MLP, one acoustic transformer block); not performance-tuned. |
+| macOS Apple Silicon, MLX (`--backend mlx`) | Upstream-supported; MLX code and optimizations are preserved by this fork. Not re-benchmarked in this environment. |
+| Linux x86_64 CPU, MLX (`--backend mlx`) | **Verified** on Python 3.12 with MLX 0.32.5: all 11 original optimization tests pass, shared suite 33/33 passes, and cold `import caramel` does not import `mlx` or `torch` (median `0.148 s` vs `0.170 s` on base). |
+| Linux x86_64 CPU, PyTorch (`--backend torch --device cpu`) | **Verified** with torch 2.16.0+cpu: synthetic full pipeline and bounded real-weight parity checks pass (vocoder, `time_table` MLP, one acoustic transformer block); 33/33 tests pass. Not performance-tuned. |
 | Linux x86_64, PyTorch CUDA (`--device cuda`, BF16) | Implemented but **not tested** here (no CUDA GPU in this environment). |
-| Native Windows 10/11, PyTorch CPU | Implemented, with a `windows-latest` smoke workflow (`.github/workflows/windows-smoke.yml`); **not yet run/verified on a native Windows machine in this session**. Linux simulated-Windows tests cover backend selection, lazy `--help` import, ffmpeg pipeline/error guidance, `web.py` WAV serving, and `bench.py` fallbacks. |
-| Native Windows 10/11, PyTorch CUDA | Implemented; **not tested** (no NVIDIA GPU/Windows environment here). |
+| Windows (`windows-latest` = Windows Server 2025), Python 3.12, PyTorch CPU | **Verified** by the `windows-smoke` GitHub Actions workflow (`.github/workflows/windows-smoke.yml`, run `50012492117` on `605c93c`): all steps succeeded and **17/17 tests passed in 4.2 s** with CPU torch 2.16.0. Covers lazy `--help`/imports, backend selection, synthetic Torch generation + vocoder, native ffmpeg Opus pipeline, `web.py` WAV listing/serving, `bench.py` fallbacks, scoring and duration cache. Synthetic tests only; no real weights were downloaded. |
+| Windows 10/11 desktop, PyTorch CPU | Same supported code path as the verified Windows Server 2025 runner; **not manually tested on a desktop Windows 10/11 machine** (and real-weight end-to-end generation was not run in CI). |
+| Windows, PyTorch CUDA | Implemented; **not tested** (no Windows NVIDIA GPU environment here). |
 
-On CPU the PyTorch backend is a compatibility path, not a speed path: expect generation to be substantially slower than Apple Silicon MLX, especially FP32 on 2-core CPUs; use `--dtype bf16 --device cpu` only if your CPU supports it and measure, or use an NVIDIA GPU for BF16 acceleration. Full real-weight generation timing was not benchmarked on this low-memory Linux test machine; bounded component checks are used instead.
+On CPU the PyTorch backend is a compatibility path, not a speed path: expect generation to be substantially slower than Apple Silicon MLX, especially FP32 on 2-core CPUs; use `--dtype bf16 --device cpu` only if your CPU supports it and measure, or use an NVIDIA GPU for BF16 acceleration. Full real-weight generation timing was not benchmarked on this low-memory Linux test machine; bounded component checks are used instead. Linux and Windows real-weight end-to-end generation with the PyTorch backend still need verification on a machine with the model weights downloaded.
 
 #### PyTorch parity tolerances
 
@@ -251,7 +254,7 @@ This section documents changes made in this fork only. The original project desc
 - `bench.py` — added: deterministic, bounded benchmark and fidelity harness. `bench.py` and `benchmarks/baseline.json` were committed before any source optimization; later extended with cross-platform memory/CPU metadata fallbacks and explicit UTF-8 I/O.
 - `tests/test_optimizations.py` — added: 11 lightweight unit/smoke checks for the changed code paths.
 - `tests/test_torch_parity.py`, `tests/test_windows_compat.py` — added: synthetic and bounded real-weight Torch/MLX parity tests, and simulated-Windows compatibility/laziness tests.
-- `.github/workflows/windows-smoke.yml` — added: `windows-latest` Python 3.12 CPU PyTorch smoke workflow using synthetic tests only (no weights download).
+- `.github/workflows/windows-smoke.yml` — added: `windows-latest` Python 3.12 CPU PyTorch smoke workflow using synthetic tests only (no weights download); passed 17/17 tests on 2026-12-17.
 - `benchmarks/baseline.json`, `benchmarks/final.json`, `benchmarks/refs/`, `benchmarks/results/` — added: untouched baseline, clean final base-vs-HEAD results, reference outputs/digests, and one result JSON per kept experiment (plus the rejected experiment log).
 - `LICENSE`, `NOTICE`, `cover.png`, `requirements.txt` — unmodified. (On Linux, `mlx-cpu==0.32.5` was installed alongside `mlx==0.32.5` in the local `.venv` for measurement; `requirements.txt` was deliberately left untouched.)
 
