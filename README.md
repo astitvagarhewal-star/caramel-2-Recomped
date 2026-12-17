@@ -175,16 +175,83 @@ To play audio while it's still being made, use `engine.stream(text, voice)`. It 
 
 Open http://127.0.0.1:7860, type some text, pick a voice and a tone, and press Generate. It works offline too.
 
+### Windows / Linux / NVIDIA (PyTorch backend)
+
+The fork adds a clean PyTorch implementation of the same model in `caramel_torch.py`; it reads the identical upstream `weights/*.safetensors` files. `caramel.py` shares the CLI, audio mastering, candidate scoring, output naming and `web.py` routes between backends. Backend selection is lazy: `--backend auto` (default, or `CARAMEL_BACKEND=auto`) uses MLX when `mlx.core` imports, otherwise PyTorch. `--backend mlx|torch` forces a backend, `--device auto|cpu|cuda` selects the Torch device, and `--dtype auto|fp32|bf16` selects the acoustic dtype (CPU defaults to FP32; CUDA defaults to BF16 when natively supported; the vocoder always runs in FP32).
+
+PowerShell on Windows, from the repository root:
+
+```powershell
+# ffmpeg with libopus must be on PATH (or install: winget install Gyan.FFmpeg)
+where.exe ffmpeg
+
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+# CPU-only PyTorch (default):
+.venv\Scripts\python.exe -m pip install -r requirements-windows.txt
+
+# NVIDIA CUDA: install the wheel for your CUDA driver first, then the rest
+# (check https://pytorch.org/get-started/locally/ for the current index tag):
+# .venv\Scripts\python.exe -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu128
+# .venv\Scripts\python.exe -m pip install -r requirements-windows.txt
+
+# download the model, about 2.4 GB
+.venv\Scripts\hf.exe download naklecha/caramel-2 config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors --local-dir weights
+
+# CPU (auto-selects torch because mlx is absent)
+.venv\Scripts\python.exe caramel.py --backend torch --device cpu "Hey, um... I'm Caramel. This is actually my voice."
+# NVIDIA GPU (auto dtype = BF16 when supported)
+.venv\Scripts\python.exe caramel.py --backend torch --device cuda "Wait, hold on... you actually got the apartment?"
+# Web UI with explicit backend/device
+.venv\Scripts\python.exe web.py --backend torch --device cpu --port 7860
+```
+
+`requirements.txt` remains the untouched upstream Apple Silicon MLX requirements. `requirements-windows.txt` contains the Python 3.12 PyTorch/CUDA-or-CPU dependency set (no `mlx`). `vc_redist`/CUDA drivers are installed by the user as for any PyTorch setup.
+
+#### Platform support status
+
+| Platform / backend | Status |
+| --- | --- |
+| macOS Apple Silicon, MLX (`--backend mlx`) | Upstream-supported; preserved by this fork and checked against the existing optimization tests. |
+| Linux x86_64 CPU, MLX (`--backend mlx`) | Verified in this fork (see benchmarks below); all 11 original optimization tests pass. |
+| Linux x86_64 CPU, PyTorch (`--backend torch --device cpu`) | Verified: synthetic full pipeline and bounded real-weight parity checks pass (vocoder, `time_table` MLP, one acoustic transformer block); not performance-tuned. |
+| Linux x86_64, PyTorch CUDA (`--device cuda`, BF16) | Implemented but **not tested** here (no CUDA GPU in this environment). |
+| Native Windows 10/11, PyTorch CPU | Implemented, with a `windows-latest` smoke workflow (`.github/workflows/windows-smoke.yml`); **not yet run/verified on a native Windows machine in this session**. Linux simulated-Windows tests cover backend selection, lazy `--help` import, ffmpeg pipeline/error guidance, `web.py` WAV serving, and `bench.py` fallbacks. |
+| Native Windows 10/11, PyTorch CUDA | Implemented; **not tested** (no NVIDIA GPU/Windows environment here). |
+
+On CPU the PyTorch backend is a compatibility path, not a speed path: expect generation to be substantially slower than Apple Silicon MLX, especially FP32 on 2-core CPUs; use `--dtype bf16 --device cpu` only if your CPU supports it and measure, or use an NVIDIA GPU for BF16 acceleration. Full real-weight generation timing was not benchmarked on this low-memory Linux test machine; bounded component checks are used instead.
+
+#### PyTorch parity tolerances
+
+Synthetic tiny-config tests (`tests/test_torch_parity.py`) compare every Torch building block and a deterministic end-to-end generation against MLX; random noise is injected identically because the two backends' RNG streams differ. Real-weight checks run each backend in a separate subprocess and exchange bounded `.npz` arrays. Measured worst-case differences on 2026-12-17 (Linux x86_64, MLX 0.32.5, torch 2.16.0+cpu):
+
+| Check | Shape | Max abs diff | RMSE | Test tolerance (max abs / RMSE) |
+| --- | --- | ---: | ---: | ---: |
+| Real `FlowEstimator.time_table` | `(16,1,1,1024)` | `0.25` | `0.0170302` | `0.5 / 0.03` |
+| Real vocoder full decode | `(7680,)` | `2.617e-07` | `2.687e-08` | `1e-4 / 1e-5` |
+| Real vocoder streaming 2+2 vs full (MLX) | `(7680,)` | `2.747e-07` | `1.789e-08` | `1e-4 / 1e-5` |
+| Real vocoder streaming 2+2 vs full (Torch) | `(7680,)` | `1.695e-07` | `1.709e-08` | `1e-4 / 1e-5` |
+| Real acoustic transformer block output | `(1,3,2048)` | `0.0241451` | `0.00121969` | `0.05 / 0.005` |
+| Real acoustic transformer block K cache | `(1,2,3,128)` | `0.0211775` | `0.00335735` | `0.05 / 0.01` |
+| Real acoustic transformer block V cache | `(1,2,3,128)` | `0.000502914` | `4.55884e-05` | `0.005 / 0.001` |
+
+Small differences on BF16 acoustic tensors come from operation/kernel ordering between MLX and PyTorch; the vocoder (always FP32) matches to ~`2.6e-7` max abs. `--help` and imports do not import `mlx` or `torch`; the existing MLX cold-import optimization is preserved (`import caramel` loads neither backend).
+
 ## Performance fork: benchmarks and changes (Linux x86_64)
 
 This section documents changes made in this fork only. The original project description, credits and macOS timings above are unchanged. Caramel-2 was built by Cloudy (https://cloudy.so), and the model is distilled from VoxCPM2 by OpenBMB (Apache License 2.0); the unmodified [NOTICE](NOTICE) and [LICENSE](LICENSE) files are retained.
 
 ### Modified and added files
 
-- `caramel.py` — modified: lazy imports of heavy optional dependencies; batched `FlowEstimator.time_table`; overlapped ffmpeg Opus encode/decode in `_master_audio`; minimal fast FFT length for `_score_candidates`. A modification notice is at the top of the file.
-- `web.py` — modified: WAV duration caching by file stat in `_list_generations`. A modification notice is at the top of the file.
-- `bench.py` — added: deterministic, bounded benchmark and fidelity harness. `bench.py` and `benchmarks/baseline.json` were committed before any source optimization.
+- `caramel.py` — modified: lazy imports of heavy optional dependencies; batched `FlowEstimator.time_table`; overlapped ffmpeg Opus encode/decode in `_master_audio`; minimal fast FFT length for `_score_candidates`; lazy `--backend auto|mlx|torch` selector (`CARAMEL_BACKEND`), shared CLI/output logic, Windows-aware ffmpeg discovery/error guidance and deadlock-safe threaded ffmpeg Opus round-trip. A modification notice is at the top of the file.
+- `caramel_mlx.py` — added: the original MLX model/vocoder/engine implementation extracted from `caramel.py`, preserving all kept MLX optimizations and re-exported lazily by `caramel.py`.
+- `caramel_torch.py` — added: clean PyTorch port of the acoustic model and vocoder loading the same upstream `weights/*.safetensors`; meta-device per-tensor loading, `--device/--dtype`, FP32 vocoder, and shared engine contract.
+- `requirements-windows.txt` — added: Python 3.12 PyTorch/CUDA-or-CPU dependencies (no `mlx`); `requirements.txt` is untouched.
+- `web.py` — modified: WAV duration caching by file stat in `_list_generations`; Windows-safe path/URL/file serving, explicit UTF-8 POST decoding, local bind/shutdown hardening, and `--backend/--device/--dtype` flags. A modification notice is at the top of the file.
+- `bench.py` — added: deterministic, bounded benchmark and fidelity harness. `bench.py` and `benchmarks/baseline.json` were committed before any source optimization; later extended with cross-platform memory/CPU metadata fallbacks and explicit UTF-8 I/O.
 - `tests/test_optimizations.py` — added: 11 lightweight unit/smoke checks for the changed code paths.
+- `tests/test_torch_parity.py`, `tests/test_windows_compat.py` — added: synthetic and bounded real-weight Torch/MLX parity tests, and simulated-Windows compatibility/laziness tests.
+- `.github/workflows/windows-smoke.yml` — added: `windows-latest` Python 3.12 CPU PyTorch smoke workflow using synthetic tests only (no weights download).
 - `benchmarks/baseline.json`, `benchmarks/final.json`, `benchmarks/refs/`, `benchmarks/results/` — added: untouched baseline, clean final base-vs-HEAD results, reference outputs/digests, and one result JSON per kept experiment (plus the rejected experiment log).
 - `LICENSE`, `NOTICE`, `cover.png`, `requirements.txt` — unmodified. (On Linux, `mlx-cpu==0.32.5` was installed alongside `mlx==0.32.5` in the local `.venv` for measurement; `requirements.txt` was deliberately left untouched.)
 
